@@ -366,19 +366,35 @@ class AlfenModbusHub:
         )
 
     async def read_modbus_data_slow(self):
-        """Station time and status, SCN, and the per-socket totals."""
-        if not await self.read_modbus_data_station_time():
-            return False
-        # A failed read (the charger may still be booting) is retried next cycle;
-        # it does not block the rest of the slow read.
-        if self._identification_pending and await self.read_modbus_data_product():
+        """Read slow register groups independently so one failure cannot hide totals."""
+
+        # Local helper for this read sequence only; it is not shared elsewhere.
+        async def read_group(label, read):
+            try:
+                success = await read()
+            except Exception:
+                _LOGGER.exception("Error reading Alfen %s", label)
+                return False
+            if not success:
+                _LOGGER.debug("Alfen %s read failed", label)
+            return success
+
+        success = await read_group("station time", self.read_modbus_data_station_time)
+
+        # Identification is retried next cycle if the charger is still booting.
+        if self._identification_pending and await read_group("product identification", self.read_modbus_data_product):
             self._identification_pending = False
-        return (
-            await self.read_modbus_data_station()
-            and await self.read_modbus_data_scn()
-            and await self.read_modbus_data_socket_totals(1)
-            and await self.read_modbus_data_socket_totals(2)
-        )
+
+        success = await read_group("station status", self.read_modbus_data_station) or success
+        if self.read_scn:
+            success = await read_group("SCN status", self.read_modbus_data_scn) or success
+
+        # The totals reader skips disabled sockets itself. Keep both reads
+        # independent so a failure on one socket cannot block the other.
+        success = await read_group("socket 1 totals", lambda: self.read_modbus_data_socket_totals(1)) or success
+        success = await read_group("socket 2 totals", lambda: self.read_modbus_data_socket_totals(2)) or success
+
+        return success
 
     async def read_modbus_data_measurements(self):
         """Live meter values and socket status: the load balancing inputs."""
