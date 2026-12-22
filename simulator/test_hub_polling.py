@@ -322,6 +322,50 @@ async def test_request_plan(new_mod, hass, results):
     log.info(f"        measurement read: {sum(c for _, _, c in measurement)} registers in {len(measurement)} requests")
 
 
+async def test_slow_totals_survive_other_read_failure(new_mod, hass, results):
+    log.info("\n=== Socket 2 totals survive socket 1 and station-time failures ===")
+    hub = new_mod.AlfenModbusHub(hass, "alfen", "127.0.0.1", STATIC_PORT, 200, 30)
+    notifications = []
+    hub._sensors.append(lambda: notifications.append(True))
+    calls = []
+
+    async def station_time_fails():
+        calls.append("station_time")
+        return False
+
+    async def station_succeeds():
+        calls.append("station")
+        return True
+
+    async def scn_fails():
+        calls.append("scn")
+        return False
+
+    async def totals_succeed(socket):
+        calls.append(f"totals_{socket}")
+        if socket == 1:
+            return False
+        hub.data["socket_2_realEnergyDeliveredSum"] = 654321.0
+        return True
+
+    hub.read_modbus_data_station_time = station_time_fails
+    hub.read_modbus_data_station = station_succeeds
+    hub.read_modbus_data_scn = scn_fails
+    hub.read_modbus_data_socket_totals = totals_succeed
+
+    await hub.async_refresh_slow_data()
+
+    results.check("socket 2 totals are attempted after socket 1 fails",
+                  "totals_1" in calls and "totals_2" in calls and calls.index("totals_1") < calls.index("totals_2"),
+                  f"calls {calls}")
+    results.check("station status is attempted and disabled SCN is skipped",
+                  "station" in calls and "scn" not in calls, f"calls {calls}")
+    results.check("socket 2 value is published after socket 1 fails",
+                  hub.data.get("socket_2_realEnergyDeliveredSum") == 654321.0 and notifications,
+                  f"value {hub.data.get('socket_2_realEnergyDeliveredSum')!r}, notifications {notifications}")
+    hub._client.close()
+
+
 async def test_timers_and_writes(new_mod, hass, results):
     log.info("\n=== Timers, write refresh, busy guard (live simulator) ===")
     hub = new_mod.AlfenModbusHub(hass, "alfen", "127.0.0.1", LIVE_PORT, 200, 4, measurement_interval=1)
@@ -615,6 +659,7 @@ async def main():
         hass = FakeHass()
         await test_register_map(new_mod, hass, results)
         await test_request_plan(new_mod, hass, results)
+        await test_slow_totals_survive_other_read_failure(new_mod, hass, results)
         await test_timers_and_writes(new_mod, hass, results)
         await test_socket_state(new_mod, hass, results)
         test_firmware_repair(new_mod, results)
